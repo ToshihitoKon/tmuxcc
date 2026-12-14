@@ -38,6 +38,28 @@ pub struct ClaudeCodeParser {
 
     // Context remaining pattern
     context_pattern: Regex,
+
+    // Status line shown above the input box while Claude Code is working
+    spinner_line_pattern: Regex,
+}
+
+/// Upper bound on the activity text taken from the spinner line.
+/// The agent tree's truncate_str counts chars, not display width, so a long
+/// full-width verb would overflow the column without this cap.
+const MAX_ACTIVITY_CHARS: usize = 30;
+
+/// Whether the line is Claude Code's input prompt ("❯", or ">" in older versions)
+fn is_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('❯') || (trimmed.starts_with('>') && trimmed.len() < 3)
+}
+
+fn last_prompt_index(lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|line| is_prompt_line(line))
+}
+
+fn is_message_start_line(line: &str) -> bool {
+    line.starts_with('⏺')
 }
 
 impl ClaudeCodeParser {
@@ -82,7 +104,38 @@ impl ClaudeCodeParser {
             context_pattern: Regex::new(
                 r"(?i)Context\s+(?:left|remaining).*?(\d+)%"
             ).unwrap(),
+
+            // e.g. "✻ Thinking… (16s · tool-input)", "✽ Thinking… (esc to interrupt)"
+            // The verb is user-configurable (spinnerVerbs), so match the shape instead of words.
+            // The elapsed-time parenthesis distinguishes it from "✻ Worked for 34s" after completion.
+            // Anchored at column 0: message bodies and tool output are indented, so a quoted
+            // spinner-like line in them must not match.
+            spinner_line_pattern: Regex::new(
+                r"^[·✢✳✶✻✽]\s+(.+?)…+\s*\((?:\d+[hms]\b|esc to interrupt)"
+            ).unwrap(),
         }
+    }
+
+    /// Find the activity text of the spinner line between the last assistant
+    /// message and the input prompt.
+    /// Scanning stops at the message instead of after a fixed number of lines,
+    /// because a long (wrapped) TODO list can sit between the spinner line and
+    /// the prompt.
+    fn detect_spinner_activity(&self, content: &str) -> Option<String> {
+        let lines: Vec<&str> = content.lines().collect();
+        // Without the input prompt this isn't the live Claude Code screen
+        // (e.g. a selection dialog), so the bottom lines can't be trusted.
+        let prompt_idx = last_prompt_index(&lines)?;
+
+        for line in lines[..prompt_idx].iter().rev() {
+            if is_message_start_line(line) || is_prompt_line(line) {
+                return None;
+            }
+            if let Some(cap) = self.spinner_line_pattern.captures(line) {
+                return Some(cap[1].trim().chars().take(MAX_ACTIVITY_CHARS).collect());
+            }
+        }
+        None
     }
 
     fn detect_approval(&self, content: &str) -> Option<(ApprovalType, String)> {
@@ -215,15 +268,9 @@ impl ClaudeCodeParser {
             return None;
         }
 
-        // Find the last prompt marker (❯ or >) - anything after this is user input area
-        let last_prompt_idx = lines.iter().rposition(|line| {
-            let trimmed = line.trim();
-            trimmed.starts_with('❯') || (trimmed.starts_with('>') && trimmed.len() < 3)
-        });
-
         // If there's a prompt marker, only look BEFORE it for choices
         // (Choices after the prompt are past responses, not active questions)
-        let search_end = last_prompt_idx.unwrap_or(lines.len());
+        let search_end = last_prompt_index(&lines).unwrap_or(lines.len());
 
         // Only check the last 25 lines before the prompt
         let search_start = search_end.saturating_sub(25);
@@ -387,9 +434,6 @@ impl AgentParser for ClaudeCodeParser {
     }
 
     fn parse_status(&self, content: &str) -> AgentStatus {
-        // Title-based spinner detection in monitor/task.rs handles Processing state.
-        // Here we only check for approval prompts, otherwise return Idle.
-
         // Check for approval prompts (highest priority)
         if let Some((approval_type, details)) = self.detect_approval(content) {
             return AgentStatus::AwaitingApproval {
@@ -398,7 +442,13 @@ impl AgentParser for ClaudeCodeParser {
             };
         }
 
-        // Default to Idle - title spinner detection will override to Processing if needed
+        // Recent Claude Code versions keep "✳" in the pane title while working,
+        // so the title spinner check in monitor/task.rs alone can't detect it.
+        if let Some(activity) = self.detect_spinner_activity(content) {
+            return AgentStatus::Processing { activity };
+        }
+
+        // Older versions are still detected as Processing by the title spinner check
         if content.trim().is_empty() {
             AgentStatus::Unknown
         } else {
@@ -526,14 +576,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_thinking() {
-        // Note: parse_status returns Idle for non-approval content.
-        // Processing state is detected by spinner in pane title (monitor/task.rs).
+    fn test_parse_status_plain_thinking_text_is_idle() {
+        // Not shaped like the spinner line (no glyph, no elapsed-time parenthesis)
         let parser = ClaudeCodeParser::new();
-        let content = "Thinking about the problem...";
+        let content = "Thinking about the problem...\n\n❯ \n";
         let status = parser.parse_status(content);
 
-        // Without approval prompt, content returns Idle
         assert!(matches!(status, AgentStatus::Idle));
     }
 
@@ -576,6 +624,117 @@ Do you want to allow this action?
         let parser = ClaudeCodeParser::new();
         // Content ending with prompt should be idle
         let content = "Some previous output\n\n❯ ";
+        let status = parser.parse_status(content);
+        assert!(
+            matches!(status, AgentStatus::Idle),
+            "Expected Idle, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_parse_status_spinner_line_above_prompt_is_processing() {
+        let parser = ClaudeCodeParser::new();
+        let content = r#"
+⏺ Bash(cargo test)
+  ⎿  Running…
+
+✻ どぅるるるるるる…… (16s · tool-input)
+███████████████████████████████ [-]
+
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  Opus 5.5 high | tmuxcc ⎇ master
+"#;
+        match parser.parse_status(content) {
+            AgentStatus::Processing { activity } => assert_eq!(activity, "どぅるるるるるる"),
+            status => panic!("Expected Processing, got {:?}", status),
+        }
+    }
+
+    #[test]
+    fn test_parse_status_legacy_spinner_line_is_processing() {
+        let parser = ClaudeCodeParser::new();
+        let content = "✽ Thinking… (esc to interrupt)\n\n❯ \n";
+        assert!(matches!(
+            parser.parse_status(content),
+            AgentStatus::Processing { .. }
+        ));
+    }
+
+    #[test]
+    fn test_parse_status_completed_spinner_line_is_idle() {
+        let parser = ClaudeCodeParser::new();
+        let content = r#"
+⏺ 修正しました。
+
+✻ Worked for 1m 34s
+
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+"#;
+        let status = parser.parse_status(content);
+        assert!(
+            matches!(status, AgentStatus::Idle),
+            "Expected Idle, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_parse_status_spinner_line_below_long_todo_list_is_processing() {
+        let parser = ClaudeCodeParser::new();
+        let todo_items = "  ☐ wrapped todo item\n    continued\n".repeat(15);
+        let content = format!(
+            "⏺ Working on it\n\n✻ Thinking… (16s · tool-use)\n  ⎿  ☒ first todo\n{}\n❯ \n",
+            todo_items
+        );
+        assert!(matches!(
+            parser.parse_status(&content),
+            AgentStatus::Processing { .. }
+        ));
+    }
+
+    #[test]
+    fn test_parse_status_indented_spinner_like_line_is_idle() {
+        let parser = ClaudeCodeParser::new();
+        let content = r#"
+⏺ 処理中は次のような行が出ます。
+
+  ✻ Thinking… (16s · tool-input)
+
+  ⎿  · Installing… (3s)
+
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+"#;
+        let status = parser.parse_status(content);
+        assert!(
+            matches!(status, AgentStatus::Idle),
+            "Expected Idle, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_parse_status_spinner_line_above_last_message_is_idle() {
+        let parser = ClaudeCodeParser::new();
+        let content = "✻ Thinking… (16s · tool-use)\n⏺ Done.\n\n❯ \n";
+        let status = parser.parse_status(content);
+        assert!(
+            matches!(status, AgentStatus::Idle),
+            "Expected Idle, got {:?}",
+            status
+        );
+    }
+
+    #[test]
+    fn test_parse_status_spinner_line_without_prompt_is_idle() {
+        let parser = ClaudeCodeParser::new();
+        let content = "⏺ Working on it\n\n✻ Thinking… (16s · tool-use)\n";
         let status = parser.parse_status(content);
         assert!(
             matches!(status, AgentStatus::Idle),

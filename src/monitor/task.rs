@@ -13,6 +13,13 @@ use crate::tmux::{refresh_process_cache, TmuxClient};
 /// Hysteresis duration - keep "Processing" status for this long after last active detection
 const STATUS_HYSTERESIS_MS: u64 = 2000;
 
+fn is_shell_command(command: &str) -> bool {
+    matches!(
+        command.trim_start_matches('-'),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh"
+    )
+}
+
 /// Update message sent from monitor to UI
 #[derive(Debug, Clone)]
 pub struct MonitorUpdate {
@@ -124,6 +131,21 @@ impl MonitorTask {
                     };
                 }
 
+                // With a shell in the foreground and no agent child process, the agent has
+                // exited, so a spinner left in its last frame (or a stale pane title) doesn't
+                // mean it is working. The child check keeps agents started from a wrapper
+                // shell script, whose foreground command is the shell.
+                let has_agent_child = pane
+                    .child_commands
+                    .iter()
+                    .any(|cmd| parser.matches(&[cmd.as_str()]));
+                if is_shell_command(&pane.command)
+                    && !has_agent_child
+                    && matches!(status, AgentStatus::Processing { .. })
+                {
+                    status = AgentStatus::Idle;
+                }
+
                 // Apply hysteresis: if status is now Idle but was recently active, keep as Processing
                 let now = Instant::now();
                 let is_active = matches!(
@@ -178,5 +200,19 @@ impl MonitorTask {
         tree.root_agents.sort_by(|a, b| a.target.cmp(&b.target));
 
         Ok(tree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_shell_command() {
+        assert!(is_shell_command("zsh"));
+        assert!(is_shell_command("-zsh")); // login shell
+        assert!(is_shell_command("bash"));
+        assert!(!is_shell_command("2.1.346")); // Claude Code shows its version
+        assert!(!is_shell_command("node"));
     }
 }
